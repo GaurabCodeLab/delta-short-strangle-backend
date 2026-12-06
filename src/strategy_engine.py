@@ -267,90 +267,218 @@ class StrategyEngine:
         if self._managed_legs is not None:
             self._managed_legs.pop(leg.product_id, None)
 
-    async def _roll_short_leg(self, trigger_leg, leg_to_replace) -> None:
+    def _request_iron_fly_conversion_for_itm_replacement(
+        self,
+        trigger_leg,
+        leg_to_replace,
+        replacement_option_type: str,
+        replacement_strike: float,
+        index_price: float | None,
+    ) -> None:
+        trigger_side = trigger_leg.option_type.lower()
+        put_leg, call_leg = (
+            (trigger_leg, leg_to_replace)
+            if trigger_side == "put"
+            else (leg_to_replace, trigger_leg)
+        )
+        self._conversion_started = True
+        self._conversion_source_pair = ShortStrangle(put_leg=put_leg, call_leg=call_leg)
+        self._conversion_target_strike = float(trigger_leg.strike)
+        self._conversion_trigger_side = trigger_side
+        self.state.adjustment_candidate = {
+            "side": trigger_side,
+            "triggering_side": trigger_side,
+            "replaced_side": replacement_option_type,
+            "replacement_in_the_money": True,
+            "replacement_strike": replacement_strike,
+            "index_price": float(index_price) if index_price is not None else None,
+        }
+        self._set_strategy_state(
+            action="converting to iron fly",
+            status="conversion pending",
+            status_message=(
+                f"ITM or unverified {replacement_option_type} replacement avoided; converting to a short straddle "
+                f"at strike {trigger_leg.strike}"
+            ),
+        )
+
+    async def _roll_short_leg(self, trigger_leg, leg_to_replace) -> ShortStraddle | None:
         async with self._adjustment_lock:
-            if self._conversion_started or self._iron_fly_mode:
-                LOGGER.info("Skipping premium adjustment because Iron Fly conversion is active")
-                return
-            if trigger_leg.option_type.lower() == leg_to_replace.option_type.lower():
-                raise ValueError("A premium adjustment must replace the opposite option type")
-            if trigger_leg.expiry.date() != leg_to_replace.expiry.date():
-                raise ValueError("Active option legs must have the same expiry before adjustment")
-            if not math.isclose(abs(trigger_leg.size), abs(leg_to_replace.size), rel_tol=0, abs_tol=5e-4):
-                raise ValueError("Active option legs must have matching quantities before adjustment")
+            convert_to_iron_fly = await self._roll_short_leg_locked(trigger_leg, leg_to_replace)
 
-            option_type = trigger_leg.option_type.lower()
-            reference_premium = self._reference_premiums.setdefault(option_type, float(trigger_leg.entry_price))
-            current = await self.exchange.get_best_quote(trigger_leg.product_id)
-            trigger_premium = reference_premium * self.settings.adjustment_multiplier
-            if current.best_ask < trigger_premium:
-                return
-            replacement_quote_target = float(current.best_ask)
-            replacement = await self.positions.get_option_product_closest_to_premium(
-                active_leg=leg_to_replace,
-                remaining_leg=trigger_leg,
-                target_premium=replacement_quote_target,
+        if not convert_to_iron_fly:
+            return None
+
+        try:
+            return await self._convert_strangle_to_iron_fly(None, None)
+        except Exception as exc:
+            LOGGER.exception("Unable to convert after an ITM premium-roll replacement was found")
+            self._set_strategy_state(
+                action="converting to iron fly",
+                status="conversion pending",
+                status_message=f"ITM replacement avoided; retrying straddle conversion: {exc}",
             )
-            if replacement is None:
-                LOGGER.warning("No narrowing replacement found for %s at premium %.8f", leg_to_replace.symbol, replacement_quote_target)
-                return
+            return None
 
-            replacement_type = PositionManager._normalize_option_type(replacement.get("contract_type"))
-            replacement_expiry = PositionManager._to_dt_safe(replacement.get("settlement_time"))
-            replacement_strike = float(replacement.get("strike_price") or 0)
-            if replacement_type and replacement_type != leg_to_replace.option_type.lower():
-                raise RuntimeError("Selected replacement has the wrong option type")
-            if replacement_expiry is None or replacement_expiry.date() != leg_to_replace.expiry.date():
-                raise RuntimeError("Selected replacement does not have the active expiry")
-            if not min(trigger_leg.strike, leg_to_replace.strike) <= replacement_strike <= max(trigger_leg.strike, leg_to_replace.strike):
-                raise RuntimeError("Selected replacement would not narrow the active strike gap")
+    async def _roll_short_leg_locked(self, trigger_leg, leg_to_replace) -> bool:
+        if self._conversion_started or self._iron_fly_mode:
+            LOGGER.info("Skipping premium adjustment because Iron Fly conversion is active")
+            return False
+        if trigger_leg.option_type.lower() == leg_to_replace.option_type.lower():
+            raise ValueError("A premium adjustment must replace the opposite option type")
+        if trigger_leg.expiry.date() != leg_to_replace.expiry.date():
+            raise ValueError("Active option legs must have the same expiry before adjustment")
+        if not math.isclose(abs(trigger_leg.size), abs(leg_to_replace.size), rel_tol=0, abs_tol=5e-4):
+            raise ValueError("Active option legs must have matching quantities before adjustment")
 
-            replacement_quote = await self.exchange.get_best_quote(int(replacement["id"]))
-            if replacement_quote.best_bid is None or replacement_quote.best_bid <= 0:
-                raise RuntimeError("Selected replacement does not have a valid bid quote")
-            await self._submit_short_close(leg_to_replace)
-            filled = await self.executor.execute_market_single_submission_with_fill_confirmation(
+        option_type = trigger_leg.option_type.lower()
+        reference_premium = self._reference_premiums.setdefault(option_type, float(trigger_leg.entry_price))
+        current = await self.exchange.get_best_quote(trigger_leg.product_id)
+        trigger_premium = reference_premium * self.settings.adjustment_multiplier
+        if current.best_ask < trigger_premium:
+            return False
+        replacement_quote_target = float(current.best_ask)
+        replacement = await self.positions.get_option_product_closest_to_premium(
+            active_leg=leg_to_replace,
+            remaining_leg=trigger_leg,
+            target_premium=replacement_quote_target,
+        )
+        if replacement is None:
+            LOGGER.warning("No narrowing replacement found for %s at premium %.8f", leg_to_replace.symbol, replacement_quote_target)
+            return False
+
+        replacement_type = PositionManager._normalize_option_type(replacement.get("contract_type"))
+        replacement_expiry = PositionManager._to_dt_safe(replacement.get("settlement_time"))
+        replacement_strike = float(replacement.get("strike_price") or 0)
+        replacement_option_type = replacement_type or leg_to_replace.option_type.lower()
+        if replacement_type and replacement_type != leg_to_replace.option_type.lower():
+            raise RuntimeError("Selected replacement has the wrong option type")
+        if replacement_expiry is None or replacement_expiry.date() != leg_to_replace.expiry.date():
+            raise RuntimeError("Selected replacement does not have the active expiry")
+        if not min(trigger_leg.strike, leg_to_replace.strike) <= replacement_strike <= max(trigger_leg.strike, leg_to_replace.strike):
+            raise RuntimeError("Selected replacement would not narrow the active strike gap")
+
+        replacement_quote = await self.exchange.get_best_quote(int(replacement["id"]))
+        if replacement_quote.best_bid is None or replacement_quote.best_bid <= 0:
+            raise RuntimeError("Selected replacement does not have a valid bid quote")
+
+        try:
+            index_price = await self.exchange.get_index_price("BTCUSDT")
+        except Exception as exc:
+            LOGGER.warning("Skipping replacement because moneyness could not be verified: %s", exc)
+            return False
+        if not math.isfinite(index_price) or index_price <= 0:
+            LOGGER.warning("Skipping replacement because index price is invalid: %s", index_price)
+            return False
+
+        if self._is_option_in_the_money(replacement_option_type, replacement_strike, index_price):
+            self._request_iron_fly_conversion_for_itm_replacement(
+                trigger_leg,
+                leg_to_replace,
+                replacement_option_type,
+                replacement_strike,
+                index_price,
+            )
+            LOGGER.warning(
+                "ITM replacement rejected product_id=%s option_type=%s strike=%s index_price=%s; converting at strike=%s",
+                replacement.get("id"),
+                replacement_option_type,
+                replacement_strike,
+                index_price,
+                trigger_leg.strike,
+            )
+            return True
+
+        await self._submit_short_close(leg_to_replace)
+        try:
+            index_price = await self.exchange.get_index_price("BTCUSDT")
+        except Exception as exc:
+            LOGGER.warning("Replacement not submitted because moneyness could not be rechecked after closing the old leg: %s", exc)
+            self._request_iron_fly_conversion_for_itm_replacement(
+                trigger_leg,
+                leg_to_replace,
+                replacement_option_type,
+                replacement_strike,
+                None,
+            )
+            return True
+        if not math.isfinite(index_price) or index_price <= 0:
+            LOGGER.warning("Replacement not submitted because refreshed index price is invalid: %s", index_price)
+            self._request_iron_fly_conversion_for_itm_replacement(
+                trigger_leg,
+                leg_to_replace,
+                replacement_option_type,
+                replacement_strike,
+                None,
+            )
+            return True
+
+        if self._is_option_in_the_money(replacement_option_type, replacement_strike, index_price):
+            self._request_iron_fly_conversion_for_itm_replacement(
+                trigger_leg,
+                leg_to_replace,
+                replacement_option_type,
+                replacement_strike,
+                index_price,
+            )
+            LOGGER.warning(
+                "ITM replacement rejected after old-leg close product_id=%s option_type=%s strike=%s index_price=%s; converting at strike=%s",
+                replacement.get("id"),
+                replacement_option_type,
+                replacement_strike,
+                index_price,
+                trigger_leg.strike,
+            )
+            return True
+
+        filled = await self.executor.execute_market_single_submission_with_fill_confirmation(
+            product_id=int(replacement["id"]),
+            side="sell",
+            size=abs(leg_to_replace.size),
+            reduce_only=False,
+        )
+        if filled + 1e-8 < abs(leg_to_replace.size):
+            await self._reconcile_managed_position(int(replacement["id"]))
+            raise RuntimeError(f"Replacement short was not fully filled for product {replacement['id']}: {filled}/{abs(leg_to_replace.size)}")
+        last_fill = getattr(self.executor, "last_fill_details", None)
+        fill_price = last_fill.get("avg_fill_price") if isinstance(last_fill, dict) else None
+        replacement_leg = await self._reconcile_managed_position(int(replacement["id"]))
+        if replacement_leg is None and fill_price is not None:
+            replacement_leg = OptionLeg(
                 product_id=int(replacement["id"]),
-                side="sell",
-                size=abs(leg_to_replace.size),
-                reduce_only=False,
+                symbol=str(replacement.get("symbol") or replacement["id"]),
+                option_type=leg_to_replace.option_type,
+                strike=replacement_strike,
+                expiry=replacement_expiry,
+                size=-float(filled),
+                entry_price=float(fill_price),
+                contract_value=float(replacement.get("contract_value") or leg_to_replace.contract_value),
             )
-            if filled + 1e-8 < abs(leg_to_replace.size):
-                await self._reconcile_managed_position(int(replacement["id"]))
-                raise RuntimeError(f"Replacement short was not fully filled for product {replacement['id']}: {filled}/{abs(leg_to_replace.size)}")
-            last_fill = getattr(self.executor, "last_fill_details", None)
-            fill_price = last_fill.get("avg_fill_price") if isinstance(last_fill, dict) else None
-            replacement_leg = await self._reconcile_managed_position(int(replacement["id"]))
-            if replacement_leg is None and fill_price is not None:
-                replacement_leg = OptionLeg(
-                    product_id=int(replacement["id"]),
-                    symbol=str(replacement.get("symbol") or replacement["id"]),
-                    option_type=leg_to_replace.option_type,
-                    strike=replacement_strike,
-                    expiry=replacement_expiry,
-                    size=-float(filled),
-                    entry_price=float(fill_price),
-                    contract_value=float(replacement.get("contract_value") or leg_to_replace.contract_value),
-                )
-                self._managed_legs[replacement_leg.product_id] = replacement_leg
-            if replacement_leg is None:
-                raise RuntimeError(f"Replacement position {replacement['id']} could not be reconciled after execution")
-            if not math.isclose(abs(replacement_leg.size), abs(trigger_leg.size), rel_tol=0, abs_tol=5e-4):
-                raise RuntimeError(f"Replacement position {replacement['id']} quantity does not match the active leg")
-            if leg_to_replace.option_type.lower() == "put":
-                self._active_put_leg = replacement_leg
-            else:
-                self._active_call_leg = replacement_leg
-            self._reference_premiums[option_type] = replacement_quote_target
-            LOGGER.info(
-                "Premium adjustment trigger=%s kept_product=%s closed_product=%s replacement_product=%s reference_premium=%.8f replacement_entry=%.8f",
-                trigger_leg.option_type,
-                trigger_leg.product_id,
-                leg_to_replace.product_id,
-                replacement["id"],
-                replacement_quote_target,
-                replacement_leg.entry_price,
-            )
+            self._managed_legs[replacement_leg.product_id] = replacement_leg
+        if replacement_leg is None:
+            raise RuntimeError(f"Replacement position {replacement['id']} could not be reconciled after execution")
+        if not math.isclose(abs(replacement_leg.size), abs(trigger_leg.size), rel_tol=0, abs_tol=5e-4):
+            raise RuntimeError(f"Replacement position {replacement['id']} quantity does not match the active leg")
+        if replacement_option_type == "put":
+            self._active_put_leg = replacement_leg
+        else:
+            self._active_call_leg = replacement_leg
+
+        replacement_reference = float(fill_price) if fill_price is not None else float(replacement_leg.entry_price)
+        if fill_price is not None:
+            replacement_leg.entry_price = float(fill_price)
+        self._reference_premiums[option_type] = replacement_quote_target
+        self._reference_premiums[replacement_option_type] = replacement_reference
+        LOGGER.info(
+            "Premium adjustment trigger=%s kept_product=%s closed_product=%s replacement_product=%s reference_premium=%.8f replacement_entry=%.8f",
+            trigger_leg.option_type,
+            trigger_leg.product_id,
+            leg_to_replace.product_id,
+            replacement["id"],
+            replacement_quote_target,
+            replacement_leg.entry_price,
+        )
+        return False
 
     @staticmethod
     def _index_touch_target(pair: ShortStrangle, index_price: float) -> tuple[str, float] | None:
@@ -359,6 +487,14 @@ class StrategyEngine:
         if index_price <= pair.put_leg.strike:
             return "put", float(pair.put_leg.strike)
         return None
+
+    @staticmethod
+    def _is_option_in_the_money(option_type: str, strike: float, index_price: float) -> bool:
+        if option_type.lower() == "call":
+            return index_price > strike
+        if option_type.lower() == "put":
+            return index_price < strike
+        raise ValueError(f"Unsupported option type: {option_type}")
 
     def _clear_conversion_request(self) -> None:
         self._conversion_started = False
@@ -882,7 +1018,9 @@ class StrategyEngine:
                             "threshold_premium": float(put_threshold),
                             "current_best_ask": float(put_quote.best_ask),
                         }
-                        await self._roll_short_leg(pair.put_leg, pair.call_leg)
+                        converted_pair = await self._roll_short_leg(pair.put_leg, pair.call_leg)
+                        if converted_pair is not None:
+                            pair = converted_pair
                     elif call_reference > 0 and call_quote.best_ask >= call_threshold:
                         self.state.adjustment_candidate = {
                             "side": "call",
@@ -892,7 +1030,9 @@ class StrategyEngine:
                             "threshold_premium": float(call_threshold),
                             "current_best_ask": float(call_quote.best_ask),
                         }
-                        await self._roll_short_leg(pair.call_leg, pair.put_leg)
+                        converted_pair = await self._roll_short_leg(pair.call_leg, pair.put_leg)
+                        if converted_pair is not None:
+                            pair = converted_pair
 
             if self._iron_fly_mode:
                 legs = list(self._managed_legs.values()) if self._managed_legs is not None else []

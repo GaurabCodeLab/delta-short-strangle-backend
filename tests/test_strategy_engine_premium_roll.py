@@ -123,7 +123,213 @@ async def test_roll_closes_triggered_leg_before_opening_replacement(settings):
     assert [leg.product_id for leg in exchange.legs] == [2, 3]
     assert positions.replacement_requests[0]["target_premium"] == 3.0
     assert engine._reference_premiums["call"] == 3.0
+    assert engine._reference_premiums["put"] == 2.8
     assert engine._managed_legs[3].entry_price == 2.8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "index_prices",
+    [(100, 100), (106, 100), (106, 0), (106, None)],
+)
+async def test_itm_replacement_is_not_sold_and_converts_to_iron_fly(settings, index_prices):
+    put = make_leg(1, "put", 90, -1, 2)
+    call = make_leg(2, "call", 110, -1, 2)
+    itm_replacement = {
+        "id": 3,
+        "symbol": "P-105",
+        "contract_type": "put_options",
+        "strike_price": 105,
+        "settlement_time": EXPIRY.isoformat(),
+        "contract_value": 1,
+    }
+    conversion_put = {
+        "id": 4,
+        "symbol": "P-110",
+        "contract_type": "put_options",
+        "strike_price": 110,
+        "settlement_time": EXPIRY.isoformat(),
+        "contract_value": 1,
+    }
+    put_wing = {
+        "id": 3,
+        "symbol": "P-105",
+        "contract_type": "put_options",
+        "strike_price": 105,
+        "settlement_time": EXPIRY.isoformat(),
+        "contract_value": 1,
+    }
+    call_wing = {
+        "id": 5,
+        "symbol": "C-115",
+        "contract_type": "call_options",
+        "strike_price": 115,
+        "settlement_time": EXPIRY.isoformat(),
+        "contract_value": 1,
+    }
+    exchange = FakeExchange(
+        [put, call],
+        {
+            1: Quote(1.0, 1.0),
+            2: Quote(3.9, 4.0),
+            3: Quote(1.0, 1.1),
+            4: Quote(2.9, 3.0),
+            5: Quote(0.9, 1.0),
+        },
+        index_price=100,
+    )
+    index_price_sequence = iter(index_prices)
+
+    async def get_index_price(symbol="BTCUSDT"):
+        index_price = next(index_price_sequence)
+        if index_price is None:
+            raise RuntimeError("index unavailable after old leg close")
+        return index_price
+
+    exchange.get_index_price = get_index_price
+    positions = FakePositions(
+        replacement=itm_replacement,
+        products_by_strike={
+            ("put", 105.0): put_wing,
+            ("put", 110.0): conversion_put,
+            ("call", 115.0): call_wing,
+        },
+    )
+    executor = FakeExecutor(
+        exchange,
+        {
+            4: make_leg(4, "put", 110, -1, 3),
+            3: make_leg(3, "put", 105, 1, 1),
+            5: make_leg(5, "call", 115, 1, 1),
+        },
+    )
+    engine = make_engine(exchange, positions, executor, settings)
+
+    converted_pair = await engine._roll_short_leg(call, put)
+
+    assert isinstance(converted_pair, ShortStraddle)
+    assert engine._iron_fly_mode is True
+    assert engine.state.current_structure == "iron_fly"
+    assert executor.calls == [
+        (1, "buy", 1, True),
+        (4, "sell", 1, False),
+        (3, "buy", 1, False),
+        (5, "buy", 1, False),
+    ]
+    assert not any(product_id == itm_replacement["id"] and side == "sell" for product_id, side, _, _ in executor.calls)
+    assert sorted((leg.option_type, leg.strike, leg.size) for leg in exchange.legs) == sorted(
+        [
+            ("put", 105, 1),
+            ("call", 110, -1),
+            ("put", 110, -1),
+            ("call", 115, 1),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_itm_replacement_remains_pending_when_straddle_conversion_fails(settings):
+    put = make_leg(1, "put", 90, -1, 2)
+    call = make_leg(2, "call", 110, -1, 2)
+    replacement = {
+        "id": 3,
+        "symbol": "P-105",
+        "contract_type": "put_options",
+        "strike_price": 105,
+        "settlement_time": EXPIRY.isoformat(),
+        "contract_value": 1,
+    }
+    exchange = FakeExchange(
+        [put, call],
+        {1: Quote(1.0, 1.0), 2: Quote(3.9, 4.0), 3: Quote(1.0, 1.1)},
+        index_price=100,
+    )
+    executor = FakeExecutor(exchange)
+    engine = make_engine(exchange, FakePositions(replacement), executor, settings)
+
+    converted_pair = await engine._roll_short_leg(call, put)
+
+    assert converted_pair is None
+    assert executor.calls == []
+    assert engine._conversion_started is True
+    assert engine.state.action == "converting to iron fly"
+    assert engine.state.status == "conversion pending"
+    assert "retrying straddle conversion" in engine.state.status_message
+
+
+@pytest.mark.parametrize(
+    ("option_type", "strike", "index_price", "expected"),
+    [
+        ("call", 100, 101, True),
+        ("call", 100, 99, False),
+        ("put", 100, 99, True),
+        ("put", 100, 101, False),
+    ],
+)
+def test_option_moneyness_classification(option_type, strike, index_price, expected):
+    assert StrategyEngine._is_option_in_the_money(option_type, strike, index_price) is expected
+
+
+def test_option_moneyness_rejects_unknown_type():
+    with pytest.raises(ValueError, match="Unsupported option type"):
+        StrategyEngine._is_option_in_the_money("straddle", 100, 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index_price", [0.0, float("nan")])
+async def test_roll_skips_replacement_when_index_quote_is_invalid(settings, index_price):
+    put = make_leg(1, "put", 90, -1, 2)
+    call = make_leg(2, "call", 110, -1, 2)
+    replacement = {
+        "id": 3,
+        "symbol": "P-100",
+        "strike_price": 100,
+        "settlement_time": EXPIRY.isoformat(),
+    }
+    exchange = FakeExchange(
+        [put, call],
+        {1: Quote(1.0, 1.0), 2: Quote(3.9, 4.0), 3: Quote(2.8, 2.9)},
+    )
+
+    async def get_index_price(symbol="BTCUSDT"):
+        return index_price
+
+    exchange.get_index_price = get_index_price
+    executor = FakeExecutor(exchange, {3: make_leg(3, "put", 100, -1, 2.8)})
+    engine = make_engine(exchange, FakePositions(replacement), executor, settings)
+
+    await engine._roll_short_leg(call, put)
+
+    assert executor.calls == []
+    assert exchange.legs == [put, call]
+
+
+@pytest.mark.asyncio
+async def test_roll_skips_replacement_when_index_quote_is_unavailable(settings):
+    put = make_leg(1, "put", 90, -1, 2)
+    call = make_leg(2, "call", 110, -1, 2)
+    replacement = {
+        "id": 3,
+        "symbol": "P-100",
+        "strike_price": 100,
+        "settlement_time": EXPIRY.isoformat(),
+    }
+    exchange = FakeExchange(
+        [put, call],
+        {1: Quote(1.0, 1.0), 2: Quote(3.9, 4.0), 3: Quote(2.8, 2.9)},
+    )
+
+    async def get_index_price(symbol="BTCUSDT"):
+        raise RuntimeError("index unavailable")
+
+    exchange.get_index_price = get_index_price
+    executor = FakeExecutor(exchange, {3: make_leg(3, "put", 100, -1, 2.8)})
+    engine = make_engine(exchange, FakePositions(replacement), executor, settings)
+
+    await engine._roll_short_leg(call, put)
+
+    assert executor.calls == []
+    assert exchange.legs == [put, call]
 
 
 @pytest.mark.asyncio
@@ -173,6 +379,8 @@ async def test_roll_tracks_fill_when_exchange_position_endpoint_is_stale(setting
     assert tracked.entry_price == pytest.approx(2.85)
     assert tracked.strike == 100
     assert engine._active_put_leg is tracked
+    assert engine._reference_premiums["put"] == pytest.approx(2.85)
+    assert engine._reference_premiums["call"] == pytest.approx(4.0)
     assert [call[0] for call in executor.calls] == [1, 3]
 
 
@@ -784,6 +992,7 @@ async def test_repeated_call_adjustment_uses_configured_latest_reference(setting
     ]
     assert [request["target_premium"] for request in positions.replacement_requests] == [first_trigger, second_trigger]
     assert engine._reference_premiums["call"] == second_trigger
+    assert engine._reference_premiums["put"] == 5.8
     assert engine._managed_legs[4].entry_price == 5.8
 
 
